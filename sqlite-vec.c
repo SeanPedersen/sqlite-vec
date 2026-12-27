@@ -403,7 +403,69 @@ static f32 distance_l2_sqr_float(const void *a, const void *b, const void *d) {
   return l2_sqr_float(a, b, d);
 }
 
+// SIMD int8 L2 distances, with the exact sums of `l2_sqr_int8`.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define VEC_INT8_L2_AVX2
+#include <immintrin.h>
+__attribute__((target("avx2"))) static f32
+l2_sqr_int8_wide_avx2(const i8 *a, const i8 *b, size_t d) {
+  __m256i sum = _mm256_setzero_si256();
+  size_t i = 0;
+  for (; i + 16 <= d; i += 16) {
+    __m256i wide_a =
+        _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(a + i)));
+    __m256i wide_b =
+        _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b + i)));
+    __m256i diff = _mm256_sub_epi16(wide_a, wide_b);
+    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(diff, diff));
+  }
+  i32 lanes[8];
+  _mm256_storeu_si256((__m256i *)lanes, sum);
+  i32 total = 0;
+  for (int lane = 0; lane < 8; lane++) {
+    total += lanes[lane];
+  }
+  for (; i < d; i++) {
+    i32 diff = (i32)a[i] - (i32)b[i];
+    total += diff * diff;
+  }
+  return sqrtf((f32)total);
+}
+#elif defined(__aarch64__)
+#define VEC_INT8_L2_NEON
+#include <arm_neon.h>
+// Not upstream's `l2_sqr_int8_neon`: it squares in 16 bits, which overflows for
+// differences above 181.
+static f32 l2_sqr_int8_wide_neon(const i8 *a, const i8 *b, size_t d) {
+  int32x4_t sum = vdupq_n_s32(0);
+  size_t i = 0;
+  for (; i + 16 <= d; i += 16) {
+    int8x16_t va = vld1q_s8(a + i);
+    int8x16_t vb = vld1q_s8(b + i);
+    int16x8_t low = vsubl_s8(vget_low_s8(va), vget_low_s8(vb));
+    int16x8_t high = vsubl_high_s8(va, vb);
+    sum = vmlal_s16(sum, vget_low_s16(low), vget_low_s16(low));
+    sum = vmlal_high_s16(sum, low, low);
+    sum = vmlal_s16(sum, vget_low_s16(high), vget_low_s16(high));
+    sum = vmlal_high_s16(sum, high, high);
+  }
+  i32 total = vaddvq_s32(sum);
+  for (; i < d; i++) {
+    i32 diff = (i32)a[i] - (i32)b[i];
+    total += diff * diff;
+  }
+  return sqrtf((f32)total);
+}
+#endif
+
 static f32 distance_l2_sqr_int8(const void *a, const void *b, const void *d) {
+#if defined(VEC_INT8_L2_AVX2)
+  if (__builtin_cpu_supports("avx2")) {
+    return l2_sqr_int8_wide_avx2(a, b, *(const size_t *)d);
+  }
+#elif defined(VEC_INT8_L2_NEON)
+  return l2_sqr_int8_wide_neon(a, b, *(const size_t *)d);
+#endif
 #ifdef SQLITE_VEC_ENABLE_NEON
   if ((*(const size_t *)d) > 7) {
     return l2_sqr_int8_neon(a, b, d);
