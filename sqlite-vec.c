@@ -7039,6 +7039,18 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       }
     }
 
+    // Once k rows are kept, drop this chunk's rows that cannot displace
+    // one of them. `min_idx` takes a pass over the chunk per row it selects, and
+    // `merge_sorted_lists` prefers kept rows on ties, so the result is the same.
+    if (k_used >= k) {
+      const f32 worst_kept = topk_distances[k_used - 1];
+      for (int i = 0; i < p->chunk_size; i++) {
+        if (bitmap_get(b, i) && chunk_distances[i] >= worst_kept) {
+          bitmap_set(b, i, 0);
+        }
+      }
+    }
+
     int used1;
     min_idx(chunk_distances, p->chunk_size, b, chunk_topk_idxs,
             min(k, p->chunk_size), bTaken, &used1);
